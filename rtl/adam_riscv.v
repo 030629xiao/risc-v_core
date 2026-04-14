@@ -164,7 +164,8 @@ localparam SCOREBOARD_RS_IDX_W_CFG = 4;
 wire [0:0] fetch_tid;
 wire [1:0] smt_stall;
 wire [1:0] smt_flush;
-wire       flush_any;
+wire       combined_flush_any;
+wire [0:0] flush_tid_selected;
 
 // SMT mode control (hardcoded for now, can be made configurable)
 // Set to 0 for single-thread tests, 1 for SMT tests
@@ -173,6 +174,7 @@ wire       flush_any;
 // Branch from Pipe0
 wire       pipe0_br_ctrl;
 wire [31:0] pipe0_br_addr;
+wire [31:0] pipe0_br_pc;
 wire [0:0] pipe0_br_tid;
 wire [15:0] pipe0_br_order_id;
 wire       pipe0_br_complete;  // branch execution complete (taken or not)
@@ -227,7 +229,6 @@ wire        global_int_en;
 
 assign smt_flush[0] = pipe0_br_ctrl && (pipe0_br_tid == 1'b0);
 assign smt_flush[1] = pipe0_br_ctrl && (pipe0_br_tid == 1'b1);
-assign flush_any    = pipe0_br_ctrl;
 
 // Stall from scoreboard / ROB. The ROB can fill before the scoreboard does;
 // if we don't reflect that backpressure to the front-end, the scoreboard may
@@ -279,9 +280,9 @@ always @(posedge clk or negedge rstn) begin
         epoch_t0   <= 8'd0;
         epoch_t1   <= 8'd0;
     end else begin
-        // Increment epoch on flush
-        if (pipe0_br_ctrl) begin
-            if (pipe0_br_tid == 1'b0)
+        // Increment epoch on resolved redirect (trap > mispredict > taken branch)
+        if (combined_flush_any) begin
+            if (flush_tid_selected == 1'b0)
                 epoch_t0 <= epoch_t0 + 8'd1;
             else
                 epoch_t1 <= epoch_t1 + 8'd1;
@@ -328,6 +329,9 @@ wire [31:0] if_inst;
 wire [31:0] if_pc;
 wire [0:0]  if_tid;
 wire        if_pred_taken;
+wire        if_mispredict_valid;
+wire [0:0]  if_mispredict_tid;
+wire [31:0] if_mispredict_pc;
 
 // Fetch buffer backpressure
 wire fb_push_ready;
@@ -339,27 +343,32 @@ wire        trap_redirect_valid = trap_enter || trap_return;
 wire [31:0] trap_redirect_pc    = trap_enter ? trap_target : 
                                    trap_return ? mepc_out : 32'd0;
 wire [0:0]  trap_redirect_tid   = 1'b0;  // M-mode only, single context
+wire        normal_branch_redirect_valid = !trap_redirect_valid && !if_mispredict_valid && pipe0_br_ctrl;
+assign combined_flush_any  = trap_redirect_valid || if_mispredict_valid || normal_branch_redirect_valid;
+assign flush_tid_selected  = trap_redirect_valid ? trap_redirect_tid :
+                             if_mispredict_valid ? if_mispredict_tid : pipe0_br_tid;
+wire [31:0] redirect_pc_selected = trap_redirect_valid ? trap_redirect_pc :
+                                   if_mispredict_valid ? if_mispredict_pc : pipe0_br_addr;
 
-// Combine flush signals: trap_redirect overrides branch
-wire [1:0]  combined_flush      = trap_redirect_valid ? {trap_redirect_tid == 1'b1, 
-                                                          trap_redirect_tid == 1'b0} :
-                                  smt_flush;
-wire        combined_flush_any  = trap_redirect_valid || flush_any;
+// Combine flush signals: trap_redirect > mispredict > normal taken branch
+wire [1:0]  combined_flush      = combined_flush_any ? {flush_tid_selected == 1'b1,
+                                                         flush_tid_selected == 1'b0} : 2'b00;
 
 stage_if u_stage_if(
     .clk              (clk              ),
     .rstn             (rstn             ),
     .pc_stall         (stall            ),
     .if_flush         (combined_flush   ),  // Use combined flush (trap > branch)
-    .br_addr_t0       (trap_redirect_valid ? trap_redirect_pc :
-                        (pipe0_br_ctrl && (pipe0_br_tid==1'b0) ? pipe0_br_addr : 32'd0)),
-    .br_addr_t1       (trap_redirect_valid ? trap_redirect_pc :
-                        (pipe0_br_ctrl && (pipe0_br_tid==1'b1) ? pipe0_br_addr : 32'd0)),
-    .br_ctrl          (trap_redirect_valid ? {trap_redirect_tid == 1'b1, trap_redirect_tid == 1'b0} :
-                        {pipe0_br_ctrl && (pipe0_br_tid==1'b1),
-                         pipe0_br_ctrl && (pipe0_br_tid==1'b0)}),
-    .bpu_update_valid (pipe0_br_ctrl    ),
-    .bpu_update_pc    (pipe0_br_addr    ),  // simplified
+    .br_addr_t0       ((combined_flush_any && (flush_tid_selected == 1'b0)) ? redirect_pc_selected : 32'd0),
+    .br_addr_t1       ((combined_flush_any && (flush_tid_selected == 1'b1)) ? redirect_pc_selected : 32'd0),
+    .br_ctrl          (combined_flush    ),
+    .br_resolve_valid (pipe0_br_complete ),
+    .br_resolve_tid   (pipe0_br_tid      ),
+    .br_resolve_pc    (pipe0_br_pc       ),
+    .br_resolve_taken (pipe0_br_ctrl     ),
+    .br_resolve_target(pipe0_br_addr     ),
+    .bpu_update_valid (pipe0_br_complete ),
+    .bpu_update_pc    (pipe0_br_pc       ),
     .bpu_update_tid   (pipe0_br_tid     ),
     .bpu_update_taken (pipe0_br_ctrl    ),
     .bpu_update_target(pipe0_br_addr    ),
@@ -370,6 +379,9 @@ stage_if u_stage_if(
     .if_pc            (if_pc            ),
     .if_tid           (if_tid           ),
     .if_pred_taken    (if_pred_taken    ),
+    .if_mispredict_valid(if_mispredict_valid),
+    .if_mispredict_tid (if_mispredict_tid),
+    .if_mispredict_pc  (if_mispredict_pc),
 
     // Task 5: External refill interface to mem_subsys M0
     .ext_mem_req_valid  (m0_req_valid),
@@ -610,8 +622,8 @@ scoreboard #(
     .clk         (clk              ),
     .rstn        (rstn             ),
     .flush       (combined_flush_any ),
-    .flush_tid   (trap_redirect_valid ? trap_redirect_tid : pipe0_br_tid ),
-    .flush_order_valid(!trap_redirect_valid && pipe0_br_ctrl),
+    .flush_tid   (flush_tid_selected ),
+    .flush_order_valid(normal_branch_redirect_valid),
     .flush_order_id(pipe0_br_order_id),
 
     // Dispatch 0
@@ -815,9 +827,9 @@ rob_lite #(
 
     // Flush interface
     .flush              (combined_flush_any),
-    .flush_tid          (trap_redirect_valid ? trap_redirect_tid : pipe0_br_tid),
-    .flush_new_epoch    ((trap_redirect_valid ? trap_redirect_tid : pipe0_br_tid) ? flush_new_epoch_t1 : flush_new_epoch_t0),
-    .flush_order_valid  (!trap_redirect_valid && pipe0_br_ctrl),
+    .flush_tid          (flush_tid_selected),
+    .flush_new_epoch    (flush_tid_selected ? flush_new_epoch_t1 : flush_new_epoch_t0),
+    .flush_order_valid  (normal_branch_redirect_valid),
     .flush_order_id     (pipe0_br_order_id),
 
     // Dispatch Port 0
@@ -1182,7 +1194,7 @@ always @(posedge clk or negedge rstn) begin
         // Clear in-flight entries for flushed thread when flush occurs
         if (combined_flush_any) begin
             for (rocc_epoch_idx = 0; rocc_epoch_idx < 32; rocc_epoch_idx = rocc_epoch_idx + 1) begin
-                if (rocc_cmd_in_flight[rocc_epoch_idx] && rocc_cmd_tid_per_tag[rocc_epoch_idx] == (trap_redirect_valid ? trap_redirect_tid : pipe0_br_tid)) begin
+                if (rocc_cmd_in_flight[rocc_epoch_idx] && rocc_cmd_tid_per_tag[rocc_epoch_idx] == flush_tid_selected) begin
                     rocc_cmd_in_flight[rocc_epoch_idx] <= 1'b0;
                 end
             end
@@ -1254,6 +1266,7 @@ exec_pipe0 #(.TAG_W(5)) u_exec_pipe0(
     .mret_valid       (pipe0_mret_valid ),
     .br_ctrl          (pipe0_br_ctrl    ),
     .br_addr          (pipe0_br_addr    ),
+    .br_pc            (pipe0_br_pc      ),
     .br_tid           (pipe0_br_tid     ),
     .br_order_id      (pipe0_br_order_id),
     .br_complete      (pipe0_br_complete)
@@ -1384,10 +1397,10 @@ lsu_shell #(
 
     // Flush interface
     .flush              (combined_flush_any ),
-    .flush_tid          (trap_redirect_valid ? trap_redirect_tid : pipe0_br_tid ),
+    .flush_tid          (flush_tid_selected ),
     .flush_new_epoch_t0 (flush_new_epoch_t0   ),
     .flush_new_epoch_t1 (flush_new_epoch_t1   ),
-    .flush_order_valid  (!trap_redirect_valid && pipe0_br_ctrl),
+    .flush_order_valid  (normal_branch_redirect_valid),
     .flush_order_id     (pipe0_br_order_id    ),
 
     // Request from exec_pipe1
