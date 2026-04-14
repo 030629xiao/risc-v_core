@@ -22,6 +22,12 @@ module stage_if (
     input  wire [31:0] br_addr_t0,     // branch target for thread 0
     input  wire [31:0] br_addr_t1,     // branch target for thread 1
     input  wire [1:0]  br_ctrl,        // [t] = branch taken for thread t
+    // ─── Branch resolve feedback for mispredict detection ───────
+    input  wire        br_resolve_valid,
+    input  wire [0:0]  br_resolve_tid,
+    input  wire [31:0] br_resolve_pc,
+    input  wire        br_resolve_taken,
+    input  wire [31:0] br_resolve_target,
 
     // ─── BPU update from EX stage ───────────────────────────────
     input  wire        bpu_update_valid,
@@ -42,6 +48,9 @@ module stage_if (
     output wire [31:0] if_pc,          // instruction PC
     output wire [0:0]  if_tid,         // thread ID
     output wire        if_pred_taken,  // BPU prediction for this instruction
+    output wire        if_mispredict_valid,
+    output wire [0:0]  if_mispredict_tid,
+    output wire [31:0] if_mispredict_pc,
 
     // ─── External refill interface to mem_subsys (Task 5) ───────
     output wire        ext_mem_req_valid,
@@ -62,7 +71,8 @@ wire [0:0]  tid_out;
 reg         fetch_req_active;
 reg [31:0]  fetch_pc_pending;
 reg [0:0]   fetch_tid_pending;
-reg         fetch_pred_pending;
+reg         fetch_pred_used_pending;
+reg [31:0]  fetch_pred_target_pending;
 
 // Stall PC when: pipeline stall, fetch buffer full, or a previous fetch
 // request is still waiting for its response.
@@ -142,6 +152,7 @@ inst_memory #(
 
 // ─── Branch prediction ──────────────────────────────────────────────────────
 wire bpu_pred_taken;
+wire [31:0] bpu_pred_target;
 
 bpu_bimodal #(
     .PHT_ENTRIES (256)
@@ -152,7 +163,7 @@ bpu_bimodal #(
     .pred_pc       (pc_out            ),
     .pred_tid      (tid_out           ),
     .pred_taken    (bpu_pred_taken    ),
-    .pred_target   (/* unused for now, target comes from EX */),
+    .pred_target   (bpu_pred_target   ),
     // Update port
     .update_valid  (bpu_update_valid  ),
     .update_pc     (bpu_update_pc     ),
@@ -167,10 +178,11 @@ bpu_bimodal #(
 
 always @(posedge clk or negedge rstn) begin
     if (!rstn) begin
-        fetch_req_active   <= 1'b0;
-        fetch_pc_pending   <= 32'd0;
-        fetch_tid_pending  <= 1'b0;
-        fetch_pred_pending <= 1'b0;
+        fetch_req_active          <= 1'b0;
+        fetch_pc_pending          <= 32'd0;
+        fetch_tid_pending         <= 1'b0;
+        fetch_pred_used_pending   <= 1'b0;
+        fetch_pred_target_pending <= 32'd0;
     end
     else begin
         if (|if_flush) begin
@@ -178,13 +190,18 @@ always @(posedge clk or negedge rstn) begin
         end
         else begin
             if (fetch_req_launch) begin
-                fetch_req_active   <= 1'b1;
-                fetch_pc_pending   <= pc_out;
-                fetch_tid_pending  <= tid_out;
-                fetch_pred_pending <= bpu_pred_taken;
+                fetch_req_active          <= 1'b1;
+                fetch_pc_pending          <= pc_out;
+                fetch_tid_pending         <= tid_out;
+                fetch_pred_used_pending   <= bpu_pred_taken;
+                fetch_pred_target_pending <= bpu_pred_target;
             end
 
             if (fetch_req_active && resp_valid_from_mem) begin
+                fetch_req_active <= 1'b0;
+            end
+
+            if (if_mispredict_valid) begin
                 fetch_req_active <= 1'b0;
             end
         end
@@ -207,11 +224,25 @@ wire [3:0] expected_epoch = (resp_tid_from_mem == 1'b0) ? epoch_t0 : epoch_t1;
 wire       response_stale = resp_valid_from_mem && (resp_epoch_from_mem != expected_epoch);
 
 wire       final_valid = fetch_req_active && resp_valid_from_mem && !response_stale;
+wire       resolve_match_pending = fetch_req_active &&
+                                   br_resolve_valid &&
+                                   (fetch_tid_pending == br_resolve_tid) &&
+                                   (fetch_pc_pending == br_resolve_pc);
+wire       pred_dir_mismatch = (fetch_pred_used_pending != br_resolve_taken);
+wire       pred_target_mismatch = fetch_pred_used_pending &&
+                                  br_resolve_taken &&
+                                  (fetch_pred_target_pending != br_resolve_target);
+wire       mispredict_detected = resolve_match_pending &&
+                                 (pred_dir_mismatch || pred_target_mismatch);
+wire [31:0] recovery_pc = br_resolve_taken ? br_resolve_target : (br_resolve_pc + 32'd4);
 
 assign if_pc         = fetch_pc_pending;
 assign if_tid        = fetch_tid_pending;
 assign if_valid      = final_valid;
 assign if_inst       = inst_from_mem;
-assign if_pred_taken = fetch_pred_pending;
+assign if_pred_taken = fetch_pred_used_pending;
+assign if_mispredict_valid = mispredict_detected;
+assign if_mispredict_tid   = br_resolve_tid;
+assign if_mispredict_pc    = recovery_pc;
 
 endmodule
